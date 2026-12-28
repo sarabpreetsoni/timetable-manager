@@ -35,13 +35,31 @@ async function normalizeCatastrophicSsrResponse(response: Response): Promise<Res
   });
 }
 
+// The browser may only load code from this site and only talk to this site and its database.
+// Inline scripts stay allowed because TanStack Start uses them to start the page.
+const database = import.meta.env["VITE_SUPABASE_URL"] ?? "";
+const contentSecurityPolicy = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data: blob:",
+  `connect-src 'self' ${database} ${database.replace(/^http/, "ws")}`.trim(),
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
+
 // Stops other sites from framing the app (clickjacking) and from sniffing content types.
 function withSecurityHeaders(response: Response): Response {
   const secured = new Response(response.body, response);
   secured.headers.set("X-Frame-Options", "DENY");
-  secured.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
+  secured.headers.set("Content-Security-Policy", contentSecurityPolicy);
   secured.headers.set("X-Content-Type-Options", "nosniff");
   secured.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  secured.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   return secured;
 }
 

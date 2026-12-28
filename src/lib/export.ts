@@ -86,7 +86,9 @@ function download(filename: string, blob: Blob) {
   URL.revokeObjectURL(url);
 }
 
-function csvEscape(v: string) {
+export function csvEscape(value: string) {
+  // Excel runs cells starting with these characters as formulas, so mark them as text.
+  const v = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
   return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
 }
 

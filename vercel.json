@@ -2,5 +2,5 @@
   "regions": ["bom1"],
   "buildCommand": "npm run build",
   "framework": null,
-  "installCommand": "npm install"
+  "installCommand": "bun install --frozen-lockfile"
 }
