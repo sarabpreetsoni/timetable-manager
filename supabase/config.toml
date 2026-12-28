@@ -1,0 +1,16 @@
+project_id = "YOUR_PROJECT_REF"
+
+[auth]
+site_url = "https://YOUR_SITE.example.com"
+additional_redirect_urls = [
+  "https://YOUR_SITE.example.com/**",
+  "http://localhost:5173/**",
+]
+# Accounts are created by invite, never by public sign-up.
+enable_signup = false
+minimum_password_length = 10
+password_requirements = "letters_digits"
+
+[auth.email]
+# Changing a password needs a recent sign-in (a reset link counts).
+secure_password_change = true

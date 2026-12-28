@@ -1,0 +1,29 @@
+# Supabase's free plan pauses a project after ~7 days without database activity.
+# This runs one small query every 3 days so the timetable stays online.
+name: Supabase keep-alive
+
+on:
+  schedule:
+    - cron: "17 3 */3 * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# Set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY under Settings > Secrets and variables > Actions > Variables.
+jobs:
+  ping:
+    if: vars.SUPABASE_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Query the database
+        env:
+          # Public browser key (also shipped in the site's JavaScript); row rules still apply.
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 \
+            "$SUPABASE_URL/rest/v1/teachers?select=id&limit=1" -H "apikey: $SUPABASE_KEY")
+          echo "HTTP $code"
+          # 401 is expected: signed-out reads are refused, but the query still reaches Postgres.
+          case "$code" in 200|401) ;; *) echo "Database unreachable (paused?)"; exit 1 ;; esac
