@@ -1,6 +1,23 @@
 # Timetable Manager
 
+[![CI](https://github.com/sarabpreetsoni/timetable-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/sarabpreetsoni/timetable-manager/actions/workflows/ci.yml)
+
 Teacher timetables, leaves and substitutions for a school.
+
+## Try it in one minute
+
+No database or account needed:
+
+```sh
+git clone https://github.com/sarabpreetsoni/timetable-manager.git
+cd timetable-manager
+npm install
+npm run demo   # open the address it prints
+```
+
+The demo uses fictional teachers and keeps its data in memory, so it resets when you reload the page.
+
+## Features
 
 - Weekly timetable per teacher, with class conflict detection
 - Mark leaves and assign free teachers as substitutes
@@ -41,3 +58,7 @@ Supabase but cannot read or change anything.
 
 `.github/workflows/supabase-keepalive.yml` runs one small query every 3 days. It stays off until you add
 the repository variables `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Released under the [MIT License](LICENSE).

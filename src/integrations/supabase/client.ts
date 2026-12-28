@@ -1,4 +1,5 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { createDemoClient } from './demo-client';
 import type { Database } from './types';
 
 function isNewSupabaseApiKey(value: string): boolean {
@@ -26,7 +27,11 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
 }
 
 
-function createSupabaseClient() {
+function createSupabaseClient(): SupabaseClient<Database> {
+  if (import.meta.env['VITE_DEMO'] === 'true') {
+    return createDemoClient() as unknown as SupabaseClient<Database>;
+  }
+
   // Use import.meta.env for client-side (Vite build-time replacement)
   // Fall back to process.env for SSR (server-side rendering)
   const SUPABASE_URL = import.meta.env['VITE_SUPABASE_URL'] || process.env['SUPABASE_URL'];
