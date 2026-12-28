@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -12,11 +12,16 @@ import {
   findConflicts,
   getFreeTeachers,
   indexSlots,
-  logAdjustment,
+  logAdjustments,
   requireSignedIn,
   slotKey,
+  withLeave,
+  withSlots,
+  withSubstitutions,
   type Conflict,
   type DraftSlot,
+  type LeaveChange,
+  type SubstitutionChange,
   type TimetableData,
 } from "@/lib/timetable";
 import { downloadTeacherExcel, readTeacherExcel, sameTeacherName } from "@/lib/teacher-excel";
@@ -60,6 +65,21 @@ export const Route = createFileRoute("/")({
 
 const TIMETABLE_KEY = ["timetable"];
 const HISTORY_KEY = ["adjustment-history"];
+// Live updates keep the data fresh, so switching tabs does not need to reload it every time.
+const STALE_TIME = 30_000;
+
+/** Show a change on screen before the database confirms it. Returns a function that undoes it. */
+async function showNow(
+  queryClient: QueryClient,
+  change: (current: TimetableData) => TimetableData,
+) {
+  await queryClient.cancelQueries({ queryKey: TIMETABLE_KEY });
+  const before = queryClient.getQueryData<TimetableData>(TIMETABLE_KEY);
+  if (before) queryClient.setQueryData(TIMETABLE_KEY, change(before));
+  return () => {
+    queryClient.setQueryData(TIMETABLE_KEY, before);
+  };
+}
 
 function Index() {
   const navigate = useNavigate();
@@ -76,11 +96,13 @@ function Index() {
   const { data, isLoading, error } = useQuery({
     queryKey: TIMETABLE_KEY,
     queryFn: fetchTimetable,
+    staleTime: STALE_TIME,
     enabled: !!session,
   });
   const { data: history } = useQuery({
     queryKey: HISTORY_KEY,
     queryFn: fetchAdjustmentHistory,
+    staleTime: STALE_TIME,
     enabled: !!session,
   });
 
@@ -95,33 +117,26 @@ function Index() {
     queryClient.invalidateQueries({ queryKey: HISTORY_KEY });
   };
 
-  // Live updates: refetch whenever any other user changes timetable data.
+  // Live updates: one save can change dozens of rows, so wait for a quiet moment and
+  // reload once instead of once per row.
   useEffect(() => {
-    const channel = supabase
-      .channel("timetable-changes")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "teachers" },
-        () => queryClient.invalidateQueries({ queryKey: TIMETABLE_KEY }),
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "schedule_slots" },
-        () => queryClient.invalidateQueries({ queryKey: TIMETABLE_KEY }),
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "leaves" },
-        () => queryClient.invalidateQueries({ queryKey: TIMETABLE_KEY }),
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "substitutions" },
-        () => queryClient.invalidateQueries({ queryKey: TIMETABLE_KEY }),
-      )
-      .subscribe();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const reloadSoon = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (queryClient.isMutating() > 0) reloadSoon();
+        else queryClient.invalidateQueries({ queryKey: TIMETABLE_KEY });
+      }, 400);
+    };
+
+    const channel = supabase.channel("timetable-changes");
+    for (const table of ["teachers", "schedule_slots", "leaves", "substitutions"]) {
+      channel.on("postgres_changes", { event: "*", schema: "public", table }, reloadSoon);
+    }
+    channel.subscribe();
 
     return () => {
+      clearTimeout(timer);
       supabase.removeChannel(channel);
     };
   }, [queryClient]);
@@ -296,18 +311,18 @@ function StaffWorkload({
   onEdit: (id: string) => void;
   refresh: () => void;
 }) {
+  const queryClient = useQueryClient();
   const slotMap = useMemo(() => indexSlots(data.slots), [data.slots]);
   const leaveFor = (id: string) =>
     data.leaves.find((l) => l.teacher_id === id && l.day === day);
 
   const toggleLeave = useMutation({
-    mutationFn: async (teacherId: string) => {
+    // One at a time, so quick clicks reach the database in order.
+    scope: { id: "leave" },
+    mutationFn: async (change: LeaveChange) => {
       await requireSignedIn();
-      const existing = leaveFor(teacherId);
-      if (existing) {
-        const { error } = await supabase.from("leaves").delete().eq("id", existing.id);
-        if (error) throw error;
-      } else {
+      const { teacherId, onLeave, day } = change;
+      if (onLeave) {
         const { error } = await supabase
           .from("leaves")
           .insert({ teacher_id: teacherId, day });
@@ -317,10 +332,24 @@ function StaffWorkload({
           .delete()
           .eq("day", day)
           .eq("sub_teacher_id", teacherId);
+      } else {
+        const { error } = await supabase
+          .from("leaves")
+          .delete()
+          .eq("teacher_id", teacherId)
+          .eq("day", day);
+        if (error) throw error;
       }
     },
-    onSuccess: refresh,
-    onError: (e: Error) => toast.error(e.message),
+    onMutate: (change) => showNow(queryClient, (current) => withLeave(current, change)),
+    onError: (e: Error, _change, undo) => {
+      undo?.();
+      toast.error(e.message);
+    },
+    // Reload only after the last queued click, so the button never flickers back.
+    onSettled: () => {
+      if (queryClient.isMutating() === 1) refresh();
+    },
   });
 
   return (
@@ -364,7 +393,7 @@ function StaffWorkload({
                   <Button
                     size="sm"
                     variant={onLeave ? "destructive" : "outline"}
-                    onClick={() => toggleLeave.mutate(t.id)}
+                    onClick={() => toggleLeave.mutate({ teacherId: t.id, day, onLeave: !onLeave })}
                   >
                     {onLeave ? "On leave" : "Leave"}
                   </Button>
@@ -392,73 +421,91 @@ function DayBoard({
   day: string;
   refresh: () => void;
 }) {
+  const queryClient = useQueryClient();
   const slotMap = useMemo(() => indexSlots(data.slots), [data.slots]);
   const onLeave = data.leaves.filter((l) => l.day === day).map((l) => l.teacher_id);
   const teacherName = (id: string) =>
     data.teachers.find((t) => t.id === id)?.name ?? "Unknown";
 
-  // Staged drafts: key = "period|absentId", value = selected subId (or null = remove)
+  // Staged drafts: key = "day|period|absentId", value = selected subId (or null = remove)
   const [drafts, setDrafts] = useState<Record<string, string | null>>({});
   const hasDrafts = Object.keys(drafts).length > 0;
 
-  const saveAll = useMutation({
-    mutationFn: async () => {
-      await requireSignedIn();
-      // Run all pending draft saves in parallel
-      await Promise.all(
-        Object.entries(drafts).map(async ([key, subId]) => {
-          const [period, absentId] = key.split("|") as [string, string];
-          const slot = slotMap.get(slotKey(absentId, day, period));
-          const base = {
-            day,
-            period,
-            absent_teacher_name: teacherName(absentId),
-            class_name: slot?.class_name ?? "",
-            subject: slot?.subject ?? "",
-          };
+  const pendingChanges = (): SubstitutionChange[] =>
+    Object.entries(drafts).map(([key, subId]) => {
+      const [day, period, absentId] = key.split("|") as [string, string, string];
+      const slot = slotMap.get(slotKey(absentId, day, period));
+      const previous = data.substitutions.find(
+        (s) => s.day === day && s.period === period && s.absent_teacher_id === absentId,
+      );
+      const shownSub = subId ?? previous?.sub_teacher_id;
+      return {
+        day,
+        period,
+        absentId,
+        subId,
+        log: {
+          day,
+          period,
+          absent_teacher_name: teacherName(absentId),
+          sub_teacher_name: shownSub ? teacherName(shownSub) : "",
+          class_name: slot?.class_name ?? "",
+          subject: slot?.subject ?? "",
+          action: subId ? "assigned" : "removed",
+        },
+      };
+    });
 
-          if (!subId) {
-            const previous = data.substitutions.find(
-              (s) => s.day === day && s.period === period && s.absent_teacher_id === absentId,
-            );
-            const { error } = await supabase
+  const saveAll = useMutation({
+    mutationFn: async (changes: SubstitutionChange[]) => {
+      await requireSignedIn();
+      const assigned = changes.flatMap((c) =>
+        c.subId
+          ? [
+              {
+                day: c.day,
+                period: c.period,
+                absent_teacher_id: c.absentId,
+                sub_teacher_id: c.subId,
+              },
+            ]
+          : [],
+      );
+      const results = await Promise.all([
+        ...(assigned.length > 0
+          ? [
+              supabase
+                .from("substitutions")
+                .upsert(assigned, { onConflict: "day,period,absent_teacher_id" }),
+            ]
+          : []),
+        ...changes
+          .filter((c) => !c.subId)
+          .map((c) =>
+            supabase
               .from("substitutions")
               .delete()
-              .eq("day", day)
-              .eq("period", period)
-              .eq("absent_teacher_id", absentId);
-            if (error) throw error;
-            await logAdjustment({
-              ...base,
-              sub_teacher_name: previous ? teacherName(previous.sub_teacher_id) : "",
-              action: "removed",
-            });
-          } else {
-            const { error } = await supabase.from("substitutions").upsert(
-              {
-                day,
-                period,
-                absent_teacher_id: absentId,
-                sub_teacher_id: subId,
-              },
-              { onConflict: "day,period,absent_teacher_id" },
-            );
-            if (error) throw error;
-            await logAdjustment({
-              ...base,
-              sub_teacher_name: teacherName(subId),
-              action: "assigned",
-            });
-          }
-        }),
-      );
+              .eq("day", c.day)
+              .eq("period", c.period)
+              .eq("absent_teacher_id", c.absentId),
+          ),
+      ]);
+      const failed = results.find((r) => r.error);
+      if (failed?.error) throw failed.error;
+      await logAdjustments(changes.map((c) => c.log));
     },
+    onMutate: (changes) =>
+      showNow(queryClient, (current) => withSubstitutions(current, changes)),
     onSuccess: () => {
       setDrafts({});
       toast.success("All substitutions saved");
-      refresh();
     },
-    onError: (e: Error) => toast.error(e.message),
+    // Drafts are kept on failure, so nothing has to be chosen again.
+    onError: (e: Error, _changes, undo) => {
+      undo?.();
+      toast.error(e.message);
+    },
+    onSettled: refresh,
   });
 
   return (
@@ -513,7 +560,7 @@ function DayBoard({
                     s.period === period &&
                     s.absent_teacher_id === gap.id,
                 );
-                const key = `${period}|${gap.id}`;
+                const key = `${day}|${period}|${gap.id}`;
                 const isPending = key in drafts;
                 const value = isPending
                   ? (drafts[key] ?? "")
@@ -592,7 +639,7 @@ function DayBoard({
               size="sm"
               className="bg-emerald-600 hover:bg-emerald-700 text-white"
               disabled={saveAll.isPending}
-              onClick={() => saveAll.mutate()}
+              onClick={() => saveAll.mutate(pendingChanges())}
             >
               {saveAll.isPending ? "Saving…" : "Save All Changes"}
             </Button>
@@ -874,6 +921,7 @@ function ImportPreview({
   data: TimetableData;
   refresh: () => void;
 }) {
+  const queryClient = useQueryClient();
   const teacher = data.teachers.find((t) => t.id === pending?.teacherId) ?? null;
   const slotMap = useMemo(() => indexSlots(data.slots), [data.slots]);
   const byKey = useMemo(
@@ -908,7 +956,8 @@ function ImportPreview({
         .upsert(rows, { onConflict: "teacher_id,day,period" });
       if (error) throw error;
     },
-    onSuccess: () => {
+    onSuccess: async () => {
+      if (teacher) await showNow(queryClient, (d) => withSlots(d, teacher.id, changes));
       toast.success(`Saved ${changes.length} period${changes.length === 1 ? "" : "s"}`);
       refresh();
       onClose();
@@ -1032,6 +1081,7 @@ function ScheduleEditor({
   data: TimetableData;
   refresh: () => void;
 }) {
+  const queryClient = useQueryClient();
   const [editDay, setEditDay] = useState<string>(DAYS[0]);
   const [draft, setDraft] = useState<Record<string, { class_name: string; subject: string }>>(
     {},
@@ -1084,7 +1134,8 @@ function ScheduleEditor({
         .upsert(rows, { onConflict: "teacher_id,day,period" });
       if (error) throw error;
     },
-    onSuccess: () => {
+    onSuccess: async () => {
+      if (teacher) await showNow(queryClient, (d) => withSlots(d, teacher.id, draftRows));
       toast.success("Schedule saved");
       setDraft({});
       setConfirmConflicts(false);
@@ -1206,6 +1257,7 @@ function AdjustmentHistory() {
   const { data: history } = useQuery({
     queryKey: HISTORY_KEY,
     queryFn: fetchAdjustmentHistory,
+    staleTime: STALE_TIME,
   });
 
   // Group entries by their timetable day (e.g. "Monday", "Tuesday"…)

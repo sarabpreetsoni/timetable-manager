@@ -17,6 +17,9 @@ const TEACHERS = [
   ["Mr. Mensah", "Physical Education"],
 ];
 
+// Supabase caps every response at this many rows by default.
+const MAX_ROWS = 1000;
+
 let nextId = 0;
 const withDefaults = (row: Row): Row => ({
   id: `demo-${++nextId}`,
@@ -68,13 +71,14 @@ export function createDemoClient() {
     const filters: ((row: Row) => boolean)[] = [];
     let run = (): Row[] => rowsOf(table).filter((row) => filters.every((f) => f(row)));
     let sort: ((a: Row, b: Row) => number) | undefined;
-    let max = Infinity;
+    let skip = 0;
+    let max = MAX_ROWS;
     let single = false;
 
     const execute = (): Result => {
       const rows = run().map((row) => ({ ...row }));
       if (sort) rows.sort(sort);
-      const limited = rows.slice(0, max);
+      const limited = rows.slice(skip, skip + Math.min(max, MAX_ROWS));
       return { data: single ? (limited[0] ?? null) : limited, error: null };
     };
 
@@ -95,6 +99,11 @@ export function createDemoClient() {
       },
       limit(count: number) {
         max = count;
+        return query;
+      },
+      range(first: number, last: number) {
+        skip = first;
+        max = last - first + 1;
         return query;
       },
       single() {

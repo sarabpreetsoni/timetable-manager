@@ -43,23 +43,39 @@ export type TimetableData = {
   substitutions: Substitution[];
 };
 
+// Supabase returns at most 1,000 rows per request, and each teacher has 48 slots.
+const PAGE_SIZE = 1000;
+
+async function fetchAllSlots(): Promise<Slot[]> {
+  const slots: Slot[] = [];
+  for (;;) {
+    const { data, error } = await supabase
+      .from("schedule_slots")
+      .select("id,teacher_id,day,period,class_name,subject")
+      .order("id")
+      .range(slots.length, slots.length + PAGE_SIZE - 1);
+    if (error) throw new Error(error.message);
+    slots.push(...data);
+    if (data.length < PAGE_SIZE) return slots;
+  }
+}
+
 export async function fetchTimetable(): Promise<TimetableData> {
   const [teachers, slots, leaves, substitutions] = await Promise.all([
     supabase.from("teachers").select("id,name,default_subject").order("created_at"),
-    supabase.from("schedule_slots").select("id,teacher_id,day,period,class_name,subject"),
+    fetchAllSlots(),
     supabase.from("leaves").select("id,teacher_id,day"),
     supabase
       .from("substitutions")
       .select("id,day,period,absent_teacher_id,sub_teacher_id"),
   ]);
 
-  const err =
-    teachers.error || slots.error || leaves.error || substitutions.error;
+  const err = teachers.error || leaves.error || substitutions.error;
   if (err) throw new Error(err.message);
 
   return {
     teachers: teachers.data ?? [],
-    slots: slots.data ?? [],
+    slots,
     leaves: leaves.data ?? [],
     substitutions: substitutions.data ?? [],
   };
@@ -202,14 +218,85 @@ export async function requireSignedIn() {
   }
 }
 
-export async function logAdjustment(entry: {
+export type AdjustmentLog = Omit<AdjustmentHistoryEntry, "id" | "created_at" | "action"> & {
+  action: "assigned" | "removed";
+};
+
+export async function logAdjustments(entries: AdjustmentLog[]) {
+  if (entries.length > 0) await supabase.from("adjustment_history").insert(entries);
+}
+
+// ── Local versions of each change, so the screen can update before the database replies ──
+
+export type LeaveChange = { teacherId: string; day: string; onLeave: boolean };
+
+export function withLeave(data: TimetableData, change: LeaveChange): TimetableData {
+  const { teacherId, day, onLeave } = change;
+  const leaves = data.leaves.filter((l) => l.teacher_id !== teacherId || l.day !== day);
+  if (!onLeave) return { ...data, leaves };
+  return {
+    ...data,
+    leaves: [...leaves, { id: `new|${teacherId}|${day}`, teacher_id: teacherId, day }],
+    // An absent teacher can no longer cover for others.
+    substitutions: data.substitutions.filter(
+      (s) => s.day !== day || s.sub_teacher_id !== teacherId,
+    ),
+  };
+}
+
+export type SubstitutionChange = {
   day: string;
   period: string;
-  absent_teacher_name: string;
-  sub_teacher_name: string;
-  class_name: string;
-  subject: string;
-  action: "assigned" | "removed";
-}) {
-  await supabase.from("adjustment_history").insert(entry);
+  absentId: string;
+  /** null removes the substitute */
+  subId: string | null;
+  log: AdjustmentLog;
+};
+
+export function withSubstitutions(
+  data: TimetableData,
+  changes: SubstitutionChange[],
+): TimetableData {
+  const changed = new Set(changes.map((c) => slotKey(c.absentId, c.day, c.period)));
+  return {
+    ...data,
+    substitutions: [
+      ...data.substitutions.filter(
+        (s) => !changed.has(slotKey(s.absent_teacher_id, s.day, s.period)),
+      ),
+      ...changes.flatMap((c) =>
+        c.subId
+          ? [
+              {
+                id: `new|${slotKey(c.absentId, c.day, c.period)}`,
+                day: c.day,
+                period: c.period,
+                absent_teacher_id: c.absentId,
+                sub_teacher_id: c.subId,
+              },
+            ]
+          : [],
+      ),
+    ],
+  };
+}
+
+export function withSlots(
+  data: TimetableData,
+  teacherId: string,
+  drafts: DraftSlot[],
+): TimetableData {
+  const slots = indexSlots(data.slots);
+  for (const d of drafts) {
+    const key = slotKey(teacherId, d.day, d.period);
+    slots.set(key, {
+      id: slots.get(key)?.id ?? `new|${key}`,
+      teacher_id: teacherId,
+      day: d.day,
+      period: d.period,
+      class_name: d.class_name,
+      subject: d.subject,
+    });
+  }
+  return { ...data, slots: [...slots.values()] };
 }
