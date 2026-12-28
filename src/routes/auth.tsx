@@ -137,6 +137,8 @@ function AuthPage() {
     try {
       const { error } = await supabase.auth.updateUser({ password });
       if (error) throw error;
+      // Whoever knew the old password should not stay signed in elsewhere.
+      await supabase.auth.signOut({ scope: "others" });
       toast.success("Password updated");
       navigate({ to: "/" });
     } catch (e) {

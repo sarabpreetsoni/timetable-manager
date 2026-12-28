@@ -471,15 +471,9 @@ function DayBoard({
             ]
           : [],
       );
-      const results = await Promise.all([
-        ...(assigned.length > 0
-          ? [
-              supabase
-                .from("substitutions")
-                .upsert(assigned, { onConflict: "day,period,absent_teacher_id" }),
-            ]
-          : []),
-        ...changes
+      // Remove first: a teacher freed here may be assigned to another class below.
+      const removed = await Promise.all(
+        changes
           .filter((c) => !c.subId)
           .map((c) =>
             supabase
@@ -489,9 +483,18 @@ function DayBoard({
               .eq("period", c.period)
               .eq("absent_teacher_id", c.absentId),
           ),
-      ]);
-      const failed = results.find((r) => r.error);
+      );
+      const failed = removed.find((r) => r.error);
       if (failed?.error) throw failed.error;
+      if (assigned.length > 0) {
+        const { error } = await supabase
+          .from("substitutions")
+          .upsert(assigned, { onConflict: "day,period,absent_teacher_id" });
+        if (error?.message.includes("substitutions_one_cover_per_period")) {
+          throw new Error("One of these teachers is already covering another class in that period.");
+        }
+        if (error) throw error;
+      }
       await logAdjustments(changes.map((c) => c.log));
     },
     onMutate: (changes) =>
@@ -516,6 +519,12 @@ function DayBoard({
             .map((id) => ({ id, slot: slotMap.get(slotKey(id, day, period)) }))
             .filter((g) => (g.slot?.class_name ?? "") !== "");
           const free = getFreeTeachers(data, day, period);
+          // Teachers picked for another class in this period, but not saved yet.
+          const pickedFor = new Map(
+            Object.entries(drafts)
+              .filter(([key, subId]) => subId && key.startsWith(`${day}|${period}|`))
+              .map(([key, subId]) => [subId, key]),
+          );
           const teaching = data.teachers.filter(
             (t) =>
               !onLeave.includes(t.id) &&
@@ -603,7 +612,11 @@ function DayBoard({
                         </option>
                       )}
                       {free
-                        .filter((t) => t.id !== current?.sub_teacher_id)
+                        .filter(
+                          (t) =>
+                            t.id !== current?.sub_teacher_id &&
+                            (pickedFor.get(t.id) ?? key) === key,
+                        )
                         .map((t) => (
                           <option key={t.id} value={t.id}>
                             {t.name}
